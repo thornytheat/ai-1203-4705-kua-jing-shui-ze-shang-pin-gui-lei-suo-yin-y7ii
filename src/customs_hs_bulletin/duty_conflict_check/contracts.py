@@ -19,6 +19,10 @@ class QueryDiffItem:
     diff_kind: str
     severity: str
     adjudication: str
+    active_top_ruling_id: str | None = None
+    shadow_top_ruling_id: str | None = None
+    active_candidate_ids: tuple[str, ...] = ()
+    shadow_candidate_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -31,6 +35,10 @@ class QueryDiffItem:
             "diff_kind": self.diff_kind,
             "severity": self.severity,
             "adjudication": self.adjudication,
+            "active_top_ruling_id": self.active_top_ruling_id,
+            "shadow_top_ruling_id": self.shadow_top_ruling_id,
+            "active_candidate_ids": list(self.active_candidate_ids),
+            "shadow_candidate_ids": list(self.shadow_candidate_ids),
         }
 
 

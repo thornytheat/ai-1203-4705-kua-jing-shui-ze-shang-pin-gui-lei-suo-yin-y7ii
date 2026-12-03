@@ -69,6 +69,21 @@ def cmd_publish(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_promote(args: argparse.Namespace) -> int:
+    pipeline = _make_pipeline(args)
+    queries = list(args.query or [])
+    receipt = pipeline.submit_promotion(
+        request_id=args.request_id,
+        shadow_generation_id=args.shadow_generation,
+        comparison_id=args.comparison_id,
+        queries=queries or None,
+        operator=args.operator,
+        note=args.note,
+    )
+    _emit_json(receipt)
+    return 0
+
+
 def cmd_revoke(args: argparse.Namespace) -> int:
     pipeline = _make_pipeline(args)
     if args.file:
@@ -179,6 +194,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--role", choices=["active", "shadow"], default="active", help="发布角色")
     p_pub.add_argument("--note", default="", help="发布备注")
     p_pub.set_defaults(func=cmd_publish)
+
+    p_promote = subparsers.add_parser(
+        "promote", help="提交带比对核验与幂等回执的影子转正请求（放行或拦停并给出理由）"
+    )
+    p_promote.add_argument("--request-id", required=True, help="转正请求幂等键；重试同一编号返回原回执")
+    p_promote.add_argument("--shadow-generation", type=int, default=None, help="待转正影子世代号（默认当前 shadow）")
+    p_promote.add_argument("--comparison-id", default=None, help="引用已登记的比对结论集编号")
+    p_promote.add_argument("--query", action="append", default=[], help="即时比对的复核查询，可重复传入")
+    p_promote.add_argument("--operator", default="cli_reviewer", help="提交操作员")
+    p_promote.add_argument("--note", default="", help="转正备注")
+    p_promote.set_defaults(func=cmd_promote)
 
     p_rev = subparsers.add_parser("revoke", help="执行作废裁定撤单并回滚世代")
     p_rev.add_argument("--file", default=None, help="撤单指令 JSON 文件")

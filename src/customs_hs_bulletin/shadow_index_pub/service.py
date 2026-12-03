@@ -240,6 +240,7 @@ class ShadowIndexPublisher:
             r
             for r in rulings
             if r.ruling_id not in set(meta.revoked_ids)
+            and r.status != "revoked"
             and r.effective_from <= meta.as_of_date
             and is_effective_on(r.effective_from, r.effective_to, meta.as_of_date, r.interval_mode)
         ]

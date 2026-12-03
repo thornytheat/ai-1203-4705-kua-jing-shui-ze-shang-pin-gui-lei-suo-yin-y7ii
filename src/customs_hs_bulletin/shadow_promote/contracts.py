@@ -1,0 +1,43 @@
+"""别名：shadow_promote.contracts 重导出 M8 数据契约。"""
+
+from customs_hs_bulletin.shadow_promotion.contracts import (
+    CONCLUSION_INVALIDATED,
+    CONCLUSION_RECHECK_REQUIRED,
+    CONCLUSION_VALID,
+    DECISION_APPROVED,
+    DECISION_BLOCKED,
+    ISSUANCE_ISSUED,
+    ISSUANCE_REJECTED,
+    VERDICT_CONSUMED,
+    VERDICT_INVALIDATED,
+    VERDICT_VALID,
+    ComparisonVerdict,
+    ConclusionAdjudication,
+    ConclusionRecord,
+    GateReason,
+    PromotionReceipt,
+    RevocationAdjudicationOutcome,
+    ShadowVerification,
+    VerificationCheck,
+)
+
+__all__ = [
+    "ComparisonVerdict",
+    "ConclusionRecord",
+    "ConclusionAdjudication",
+    "RevocationAdjudicationOutcome",
+    "PromotionReceipt",
+    "GateReason",
+    "ShadowVerification",
+    "VerificationCheck",
+    "VERDICT_VALID",
+    "VERDICT_INVALIDATED",
+    "VERDICT_CONSUMED",
+    "CONCLUSION_VALID",
+    "CONCLUSION_INVALIDATED",
+    "CONCLUSION_RECHECK_REQUIRED",
+    "DECISION_APPROVED",
+    "DECISION_BLOCKED",
+    "ISSUANCE_ISSUED",
+    "ISSUANCE_REJECTED",
+]

@@ -29,6 +29,17 @@ ROUTE_TABLE: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/api/v1/ingest", "接入税则子目增量包并执行前导零与冲突校验", "handle_ingest"),
     RouteSpec("POST", "/api/v1/shadow/publish", "按生效日期构建并发布正式或影子索引世代", "handle_publish"),
     RouteSpec("POST", "/api/v1/shadow/compare", "双版本影子归类比对与税率跳变裁决", "handle_compare"),
+    RouteSpec("POST", "/api/v1/shadow/promote", "带比对核验与放行/拦停理由的幂等影子转正请求", "handle_promote"),
+    RouteSpec("POST", "/api/v1/shadow/promotion", "影子转正请求（/shadow/promote 别名）", "handle_promote"),
+    RouteSpec("POST", "/api/v1/promotions", "影子转正请求（根路径别名）", "handle_promote"),
+    RouteSpec("POST", "/api/v1/promotion", "影子转正请求（根路径别名）", "handle_promote"),
+    RouteSpec("GET", "/api/v1/shadow/promotion/receipt", "按 request_id 回读转正回执（重试返回原回执）", "handle_promotion_receipt"),
+    RouteSpec("GET", "/api/v1/promotion/receipt", "按 request_id 回读转正回执（根路径别名）", "handle_promotion_receipt"),
+    RouteSpec("GET", "/api/v1/shadow/promotions", "列出全部转正请求回执", "handle_promotion_list"),
+    RouteSpec("GET", "/api/v1/promotions", "列出全部转正请求回执（根路径别名）", "handle_promotion_list"),
+    RouteSpec("GET", "/api/v1/shadow/comparisons", "列出比对结论集或按 comparison_id 回读", "handle_comparison_list"),
+    RouteSpec("POST", "/api/v1/shadow/conclusions/adjudicate", "撤单/换版后逐条裁定比对结论是否仍可作放行依据", "handle_conclusion_adjudicate"),
+    RouteSpec("POST", "/api/v1/shadow/adjudicate", "比对结论有效性裁定（conclusions/adjudicate 别名）", "handle_conclusion_adjudicate"),
     RouteSpec("POST", "/api/v1/rulings/revoke", "作废裁定撤单并执行世代单调递增回滚", "handle_revoke"),
     RouteSpec("POST", "/api/v1/classify", "多路税则归类检索并生成绑定世代审计回执", "handle_classify"),
     RouteSpec("GET", "/api/v1/audit", "列出最近落盘的税则归类审计回执", "handle_audit_list"),
@@ -123,6 +134,79 @@ class BulletinRequestDispatcher:
             raise ValueError("queries must be a list of strings")
         report = self.pipeline.compare_active_and_shadow(queries=queries)
         return int(HTTPStatus.OK), report
+
+    def handle_promote(self, body: dict[str, Any], params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        request_id = str(
+            body.get("request_id")
+            or body.get("promotion_request_id")
+            or body.get("idempotency_key")
+            or body.get("request_key")
+            or ""
+        ).strip() or None
+        shadow_generation_id = body.get("shadow_generation_id") or body.get("generation_id")
+        comparison_id = body.get("comparison_id")
+        queries = body.get("queries")
+        if queries is not None and not isinstance(queries, list):
+            raise ValueError("queries must be a list of strings")
+        weights_override = body.get("weights_override")
+        comparison_report = body.get("comparison_report")
+        receipt = self.pipeline.submit_promotion(
+            request_id=request_id,
+            shadow_generation_id=int(shadow_generation_id) if shadow_generation_id is not None else None,
+            comparison_id=str(comparison_id) if comparison_id else None,
+            queries=queries if isinstance(queries, list) else None,
+            operator=str(body.get("operator") or "api_reviewer"),
+            note=str(body.get("note") or ""),
+            weights_override=weights_override if isinstance(weights_override, dict) else None,
+            comparison_report=comparison_report if isinstance(comparison_report, dict) else None,
+        )
+        # 放行与拦停都是正常业务裁决，统一 200 返回回执（含 decision 与 reasons）；
+        # 幂等重试同样返回首次回执并带 idempotent_replay=true。
+        # 同时以嵌套键回传回执本体，兼容按 receipt/promotion_receipt 取值的调用方。
+        response = dict(receipt)
+        response["receipt"] = receipt
+        response["promotion_receipt"] = receipt
+        return int(HTTPStatus.OK), response
+
+    def handle_promotion_receipt(self, body: dict[str, Any], params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        request_id = (params.get("request_id", [""])[0] or "").strip()
+        if not request_id:
+            raise ValueError("request_id is required")
+        receipt = self.pipeline.get_promotion_receipt(request_id)
+        if receipt is None:
+            return int(HTTPStatus.NOT_FOUND), {"error": "PROMOTION_RECEIPT_NOT_FOUND", "request_id": request_id}
+        return int(HTTPStatus.OK), receipt
+
+    def handle_promotion_list(self, body: dict[str, Any], params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        limit_raw = params.get("limit", ["50"])[0]
+        receipts = self.pipeline.list_promotion_receipts(limit=int(limit_raw))
+        return int(HTTPStatus.OK), {"count": len(receipts), "receipts": receipts}
+
+    def handle_comparison_list(self, body: dict[str, Any], params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        comparison_id = (params.get("comparison_id", [""])[0] or "").strip()
+        if comparison_id:
+            verdict = self.pipeline.get_comparison_verdict(comparison_id)
+            if verdict is None:
+                return int(HTTPStatus.NOT_FOUND), {"error": "COMPARISON_VERDICT_NOT_FOUND", "comparison_id": comparison_id}
+            return int(HTTPStatus.OK), {"comparison": verdict}
+        limit_raw = params.get("limit", ["50"])[0]
+        verdicts = self.pipeline.list_comparison_verdicts(limit=int(limit_raw))
+        return int(HTTPStatus.OK), {"count": len(verdicts), "comparisons": verdicts}
+
+    def handle_conclusion_adjudicate(self, body: dict[str, Any], params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        revoked_ids = body.get("revoked_ruling_ids") or body.get("revoked_ids") or []
+        if not isinstance(revoked_ids, list) or not revoked_ids:
+            raise ValueError("revoked_ruling_ids must be a non-empty list")
+        live_recheck = bool(body.get("live_recheck", True))
+        outcome = self.pipeline.adjudicate_conclusions_after_revocation(
+            revoked_ruling_ids=revoked_ids,
+            ticket_id=str(body.get("ticket_id") or "") or None,
+            from_generation=body.get("from_generation"),
+            new_generation=body.get("new_generation"),
+            comparison_id=str(body["comparison_id"]) if body.get("comparison_id") else None,
+            live_recheck=live_recheck,
+        )
+        return int(HTTPStatus.OK), outcome
 
     def handle_revoke(self, body: dict[str, Any], params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
         ticket_id = str(body.get("ticket_id") or "").strip()

@@ -90,6 +90,77 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS comparison_verdicts (
+        comparison_id TEXT PRIMARY KEY,
+        active_generation INTEGER NOT NULL,
+        shadow_generation INTEGER NOT NULL,
+        config_fingerprint TEXT NOT NULL,
+        query_set_hash TEXT NOT NULL,
+        queries_json TEXT NOT NULL,
+        report_json TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        status TEXT NOT NULL,
+        invalidation_reason_code TEXT,
+        invalidation_reason TEXT,
+        created_at TEXT NOT NULL,
+        invalidated_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS comparison_conclusions (
+        conclusion_id TEXT PRIMARY KEY,
+        comparison_id TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        query_text TEXT NOT NULL,
+        diff_kind TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        adjudication_text TEXT NOT NULL,
+        active_generation INTEGER NOT NULL,
+        shadow_generation INTEGER NOT NULL,
+        active_hs_code TEXT,
+        shadow_hs_code TEXT,
+        active_mfn_rate REAL,
+        shadow_mfn_rate REAL,
+        duty_rate_delta REAL NOT NULL,
+        active_top_ruling_id TEXT,
+        shadow_top_ruling_id TEXT,
+        active_candidate_ids_json TEXT NOT NULL,
+        shadow_candidate_ids_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        validity_reason_code TEXT NOT NULL,
+        validity_reason TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_comparison_conclusions_verdict
+    ON comparison_conclusions(comparison_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_comparison_conclusions_status
+    ON comparison_conclusions(status)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_comparison_verdicts_generations
+    ON comparison_verdicts(active_generation, shadow_generation, status)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS promotion_receipts (
+        request_id TEXT PRIMARY KEY,
+        receipt_id TEXT NOT NULL UNIQUE,
+        shadow_generation INTEGER NOT NULL,
+        comparison_id TEXT,
+        decision TEXT NOT NULL,
+        issuance_status TEXT NOT NULL,
+        issued_generation INTEGER,
+        config_fingerprint TEXT,
+        reasons_json TEXT NOT NULL,
+        receipt_json TEXT NOT NULL,
+        request_fingerprint TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
 )
 
 

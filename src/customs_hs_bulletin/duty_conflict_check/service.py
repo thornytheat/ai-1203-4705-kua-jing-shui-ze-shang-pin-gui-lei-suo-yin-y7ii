@@ -59,6 +59,10 @@ class DutyConflictChecker:
 
             active_top = active_resp.candidates[0] if active_resp.candidates else None
             shadow_top = shadow_resp.candidates[0] if shadow_resp.candidates else None
+            active_candidate_ids = tuple(cand.ruling_id for cand in active_resp.candidates)
+            shadow_candidate_ids = tuple(cand.ruling_id for cand in shadow_resp.candidates)
+            active_top_ruling_id = active_candidate_ids[0] if active_candidate_ids else None
+            shadow_top_ruling_id = shadow_candidate_ids[0] if shadow_candidate_ids else None
 
             if active_top is None and shadow_top is None:
                 empty_both += 1
@@ -73,6 +77,10 @@ class DutyConflictChecker:
                         diff_kind="EMPTY_BOTH",
                         severity="info",
                         adjudication="双版本均未命中任何有效裁定，保留空命中状态",
+                        active_top_ruling_id=None,
+                        shadow_top_ruling_id=None,
+                        active_candidate_ids=active_candidate_ids,
+                        shadow_candidate_ids=shadow_candidate_ids,
                     )
                 )
                 continue
@@ -91,6 +99,10 @@ class DutyConflictChecker:
                         diff_kind="SHADOW_DROPPED_HIT",
                         severity="blocker",
                         adjudication="影子版本丢失原有命中，阻断发布并需人工复核",
+                        active_top_ruling_id=active_top_ruling_id,
+                        shadow_top_ruling_id=None,
+                        active_candidate_ids=active_candidate_ids,
+                        shadow_candidate_ids=shadow_candidate_ids,
                     )
                 )
                 continue
@@ -108,6 +120,10 @@ class DutyConflictChecker:
                         diff_kind="SHADOW_NEW_COVERAGE",
                         severity="notice",
                         adjudication="影子版本新增税则覆盖，可结合税目公告复核放行",
+                        active_top_ruling_id=None,
+                        shadow_top_ruling_id=shadow_top_ruling_id,
+                        active_candidate_ids=active_candidate_ids,
+                        shadow_candidate_ids=shadow_candidate_ids,
                     )
                 )
                 continue
@@ -158,6 +174,10 @@ class DutyConflictChecker:
                     diff_kind=diff_kind,
                     severity=severity,
                     adjudication=adjudication,
+                    active_top_ruling_id=active_top_ruling_id,
+                    shadow_top_ruling_id=shadow_top_ruling_id,
+                    active_candidate_ids=active_candidate_ids,
+                    shadow_candidate_ids=shadow_candidate_ids,
                 )
             )
 

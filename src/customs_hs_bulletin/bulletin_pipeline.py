@@ -17,6 +17,7 @@ from customs_hs_bulletin.shadow_index_pub.service import (
     ShadowIndexPublisher,
     compute_config_fingerprint,
 )
+from customs_hs_bulletin.shadow_promotion.service import ShadowPromotionService
 from customs_hs_bulletin.tariff_db import TariffSqliteGateway
 from customs_hs_bulletin.tariff_entry_ingest.service import TariffEntryIngestService
 
@@ -82,6 +83,14 @@ class CustomsBulletinPipeline:
             max_duty_jump_pct=float(self.policy_config.get("max_duty_jump_pct", 5.0)),
         )
         self.audit_service = CustomsReplayAuditService(self.gateway, self.snapshot_dir)
+        self.promotion_service = ShadowPromotionService(
+            gateway=self.gateway,
+            publisher=self.publisher,
+            conflict_checker=self.conflict_checker,
+            vault=self.vault_service,
+            snapshot_dir=self.snapshot_dir,
+            max_duty_jump_pct=float(self.policy_config.get("max_duty_jump_pct", 5.0)),
+        )
 
     def ingest_rows(
         self,
@@ -127,46 +136,191 @@ class CustomsBulletinPipeline:
         note: str = "",
         weights_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """基于指定生效日期发布正式版或影子版税则索引世代。"""
+        """基于指定生效日期发布正式版或影子版税则索引世代。
+
+        正式索引因换版（role=active 新世代）更新时，绑定旧正式世代的比对结论集
+        随即失效，防止陈旧结论继续充当转正放行依据。
+        """
         effective_date = as_of_date or str(self.policy_config.get("default_as_of_date", "2026-06-30"))
         merged_weights = dict(self.weights_config)
         if weights_override:
             merged_weights.update(weights_override)
+        previous_active = self.publisher.get_current_meta("active") if role == "active" else None
         snapshot = self.publisher.publish_generation(
             as_of_date=effective_date,
             config=merged_weights,
             role=role,
             note=note,
         )
-        return snapshot.to_summary()
+        summary = snapshot.to_summary()
+        if role == "active":
+            invalidated = self.promotion_service.invalidate_verdicts_for_active_change(
+                new_generation_id=snapshot.meta.generation_id,
+                reason_code="ACTIVE_INDEX_VERSION_REPLACED",
+                previous_generation_id=previous_active.generation_id if previous_active else None,
+            )
+            summary["invalidated_comparison_ids"] = invalidated
+        return summary
 
     def compare_active_and_shadow(
         self,
         queries: Sequence[str],
         weights_override: dict[str, Any] | None = None,
+        persist: bool = True,
     ) -> dict[str, Any]:
-        """对当前正式世代与影子世代做归类差异校验与放行评估。"""
+        """对当前正式世代与影子世代做归类差异校验，并登记为可裁定的比对结论集。
+
+        返回 M6 比对报告字典，并额外携带 ``comparison_id`` 与逐条结论记录，
+        供转正闸门引用与撤单后的影响面裁定。
+        """
         merged_weights = dict(self.weights_config)
         if weights_override:
             merged_weights.update(weights_override)
-        active_snap = self.publisher.load_snapshot(config=merged_weights, role="active")
-        shadow_snap = self.publisher.load_snapshot(config=merged_weights, role="shadow")
-        report = self.conflict_checker.compare_snapshots(
-            active_snapshot=active_snap,
-            shadow_snapshot=shadow_snap,
+        verdict = self.promotion_service.run_comparison(
             queries=queries,
             config=merged_weights,
+            persist=persist,
         )
-        return report.to_dict()
+        payload = verdict.report.to_dict()
+        if persist:
+            payload["comparison_id"] = verdict.comparison_id
+            payload["verdict_status"] = verdict.status
+            payload["config_fingerprint"] = verdict.config_fingerprint
+            payload["conclusion_records"] = [item.to_dict() for item in verdict.conclusions]
+        return payload
 
-    def promote_shadow(self, shadow_generation_id: int, note: str = "promote verified shadow") -> dict[str, Any]:
-        """将已通过比对的影子世代提升为正式生效世代。"""
+    def record_shadow_comparison(
+        self,
+        queries: Sequence[str],
+        weights_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """显式执行并持久化双版本比对结论集（``compare_active_and_shadow`` 的领域别名）。"""
+        return self.compare_active_and_shadow(queries=queries, weights_override=weights_override)
+
+    def submit_promotion(
+        self,
+        request_id: str | None = None,
+        shadow_generation_id: int | None = None,
+        comparison_id: str | None = None,
+        queries: Sequence[str] | None = None,
+        operator: str = "api_reviewer",
+        note: str = "",
+        weights_override: dict[str, Any] | None = None,
+        comparison_report: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """提交带幂等回执的影子转正请求：核验 + 阻断税率跳变闸门，放行或拦停并给出理由。
+
+        同一 ``request_id`` 重试始终返回首次回执（``idempotent_replay=True``），
+        不会重复签发正式世代。
+        """
+        merged_weights = dict(self.weights_config)
+        if weights_override:
+            merged_weights.update(weights_override)
+        receipt = self.promotion_service.submit_promotion(
+            request_id=request_id,
+            shadow_generation_id=shadow_generation_id,
+            comparison_id=comparison_id,
+            queries=list(queries) if queries is not None else None,
+            config=merged_weights,
+            operator=operator,
+            note=note,
+            comparison_report=comparison_report,
+        )
+        return receipt.to_dict()
+
+    # 领域化别名，便于调用方按“转正请求/带比对转正”语义调用
+    promote_shadow_request = submit_promotion
+    submit_shadow_promotion = submit_promotion
+    promote_shadow_with_receipt = submit_promotion
+    promote_shadow_with_gate = submit_promotion
+    create_promotion_request = submit_promotion
+
+    def request_shadow_promotion(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self.submit_promotion(*args, **kwargs)
+
+    def promote_with_comparison(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self.submit_promotion(*args, **kwargs)
+
+    def get_promotion_receipt(self, request_id: str) -> dict[str, Any] | None:
+        receipt = self.promotion_service.get_receipt(request_id)
+        return receipt.to_dict() if receipt is not None else None
+
+    def list_promotion_receipts(self, limit: int = 50) -> list[dict[str, Any]]:
+        return [receipt.to_dict() for receipt in self.promotion_service.list_receipts(limit=limit)]
+
+    def get_comparison_verdict(self, comparison_id: str) -> dict[str, Any] | None:
+        verdict = self.promotion_service.get_verdict(comparison_id)
+        return verdict.to_dict() if verdict is not None else None
+
+    def list_comparison_verdicts(self, limit: int = 50) -> list[dict[str, Any]]:
+        return [verdict.to_dict() for verdict in self.promotion_service.list_verdicts(limit=limit)]
+
+    def adjudicate_conclusions_after_revocation(
+        self,
+        revoked_ruling_ids: Sequence[str],
+        *,
+        ticket_id: str | None = None,
+        from_generation: int | None = None,
+        new_generation: int | None = None,
+        comparison_id: str | None = None,
+        live_recheck: bool = True,
+        weights_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """撤单更新后逐条裁定既有比对结论哪些还能作放行依据（近切换窗口的定向裁定）。"""
+        merged_weights = dict(self.weights_config)
+        if weights_override:
+            merged_weights.update(weights_override)
+        outcome = self.promotion_service.adjudicate_after_revocation(
+            revoked_ruling_ids=revoked_ruling_ids,
+            ticket_id=ticket_id,
+            from_generation=from_generation,
+            new_generation=new_generation,
+            comparison_id=comparison_id,
+            config=merged_weights,
+            live_recheck=live_recheck,
+        )
+        return outcome.to_dict()
+
+    def promote_shadow(
+        self,
+        shadow_generation_id: int,
+        note: str = "promote verified shadow",
+        request_id: str | None = None,
+        comparison_id: str | None = None,
+        queries: Sequence[str] | None = None,
+        enforce_gate: bool = False,
+        operator: str = "system",
+    ) -> dict[str, Any]:
+        """将影子世代提升为正式生效世代。
+
+        保持既有低层转正行为不变（无 ``request_id``/``enforce_gate`` 时直接签发，
+        供既有编排与端到端流程使用）；传入 ``request_id`` 或 ``enforce_gate=True``
+        时改走带比对核验、放行/拦停理由与幂等回执的转正闸门。
+        """
+        if request_id is not None or enforce_gate:
+            return self.submit_promotion(
+                request_id=request_id,
+                shadow_generation_id=shadow_generation_id,
+                comparison_id=comparison_id,
+                queries=queries,
+                operator=operator,
+                note=note,
+            )
+        previous_active = self.publisher.get_current_meta("active")
         snap = self.publisher.promote_shadow_to_active(
             shadow_generation_id=shadow_generation_id,
             config=self.weights_config,
             note=note,
         )
-        return snap.to_summary()
+        summary = snap.to_summary()
+        # 既有转正路径同样属于“正式索引换版”：绑定旧正式世代的比对结论随即失效
+        invalidated = self.promotion_service.invalidate_verdicts_for_active_change(
+            new_generation_id=snap.meta.generation_id,
+            reason_code="SHADOW_PROMOTED_AS_ACTIVE",
+            previous_generation_id=previous_active.generation_id if previous_active else None,
+        )
+        summary["invalidated_comparison_ids"] = invalidated
+        return summary
 
     def revoke_rulings(
         self,
@@ -175,8 +329,14 @@ class CustomsBulletinPipeline:
         reason: str,
         revoked_ruling_ids: Sequence[str],
         rollback_to_generation: int,
+        adjudicate_conclusions: bool = True,
     ) -> dict[str, Any]:
-        """执行作废裁定撤单并回滚至指定安全世代（新世代号严格递增）。"""
+        """执行作废裁定撤单并回滚至指定安全世代（新世代号严格递增）。
+
+        撤单使正式索引更新为新世代；随后立即对既有比对结论做影响面裁定：
+        绑定回滚前正式世代的结论按证据链逐条判定是否仍可作放行依据，
+        避免全量重验错过切换窗口，并防止作废裁定随影子版回流。
+        """
         req = RevocationRequest(
             ticket_id=ticket_id,
             operator=operator,
@@ -185,7 +345,18 @@ class CustomsBulletinPipeline:
             rollback_to_generation=int(rollback_to_generation),
         )
         outcome = self.revoke_mgr.revoke_and_rollback(req, config=self.weights_config)
-        return outcome.to_dict()
+        result = outcome.to_dict()
+        if adjudicate_conclusions:
+            adjudication = self.promotion_service.adjudicate_after_revocation(
+                revoked_ruling_ids=req.revoked_ruling_ids,
+                ticket_id=req.ticket_id,
+                from_generation=outcome.record.from_generation,
+                new_generation=outcome.record.new_generation,
+                config=self.weights_config,
+                live_recheck=True,
+            )
+            result["conclusion_adjudication"] = adjudication.to_dict()
+        return result
 
     def classify_and_audit(
         self,
@@ -241,4 +412,17 @@ class CustomsBulletinPipeline:
             "monotonic_generations_ok": self.revoke_mgr.verify_monotonic_generations(),
             "revision_batches": self.vault_service.list_batches(),
             "recent_receipts": [r.receipt_id for r in self.audit_service.list_receipts(limit=10)],
+            "promotion_receipt_count": len(self.promotion_service.list_receipts(limit=500)),
+            "comparison_verdict_count": len(self.promotion_service.list_verdicts(limit=500)),
+            "latest_promotion_receipts": [
+                {
+                    "request_id": receipt.request_id,
+                    "receipt_id": receipt.receipt_id,
+                    "decision": receipt.decision,
+                    "issued_generation": receipt.issued_generation,
+                    "idempotent_replay": receipt.idempotent_replay,
+                    "created_at": receipt.created_at,
+                }
+                for receipt in self.promotion_service.list_receipts(limit=10)
+            ],
         }
